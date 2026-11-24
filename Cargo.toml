@@ -1,0 +1,43 @@
+[package]
+name = "yeelight-tray"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Windows tray app: screen glow (ambient light) for a Yeelight light strip over the LAN protocol, plus a Claude Code status light"
+license = "MIT"
+repository = "https://github.com/Looty/yeelight-tray"
+publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# panic = "unwind" (default) on purpose: a panic in the glow engine is caught, the strip is restored
+# and the engine retries, instead of the process dying with the strip left on the last glow color.
+
+[dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

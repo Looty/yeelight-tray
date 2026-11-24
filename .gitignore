@@ -1,0 +1,9 @@
+# Allowlist: only the files below are published (no builds, ini, logs or marker files).
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/Cargo.toml
+!/Cargo.lock
+!/src/
+!/docs/
