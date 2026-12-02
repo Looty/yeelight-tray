@@ -111,13 +111,14 @@ fps=30
 
 ## Log
 
-`yeelight-tray.log` next to the exe: one line per event (start, glow on/off, strip address and where it came from, music mode, restore, errors) plus a stats line every minute while glowing (fps, capture time, sends per second, color, brightness). Over 64 KB it is renamed to `yeelight-tray.log.1` and a new file is started.
+`yeelight-tray.log` next to the exe: one line per event (start, glow on/off, strip address and where it came from, music mode, restore, errors) plus a stats line every minute while glowing (fps, capture time, sends per second, color, brightness, how many cells are left out as static and where the color came from). Over 64 KB it is renamed to `yeelight-tray.log.1` and a new file is started.
 
 ## How the color is picked
 
-Each frame, the primary screen is scaled down to 64x36 pixels and only a ring along its edges is used.
+Each frame, the primary screen is scaled down to 128x72 pixels and only a ring along its edges is used.
 
 - Black letterbox or pillarbox bars are cropped out. A new border is adopted after 50 identical frames (about 1.7 s at 30 fps), so a dark scene does not count as bars.
+- Areas that stay the same while the rest of the screen changes are left out: a game HUD, the taskbar, browser toolbars, a channel logo, the black margin around a window. A cell is left out once it has sat unchanged through two screen changes (at least a quarter of the screen different, two frames in a row), and comes back after it has changed in two. On a screen that doesn't change, nothing is left out. If almost nothing is left of the ring, the color comes from all changing areas; if even those are too few, from the whole ring as before.
 - The color is the dominant hue: the pixels in the strongest 45-degree hue window (plus the neutral pixels), averaged in linear light. Two different colors on screen give one of them, not a mix of both.
 - Brightness is the brightest channel of the whole ring's average, so a pure blue screen gives full brightness.
 - Dark scenes hold the last hue at the lowest brightness instead of flickering between hues.

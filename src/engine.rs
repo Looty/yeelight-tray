@@ -982,7 +982,7 @@ impl<'a> Session<'a> {
                 util::log(
                     &self.paths.log,
                     &format!(
-                        "stats fps={:.1} capture_ms={:.1} sends/s={:.1} rgb={:06X} bright={}{} analysis_us={:.0} mode={} border={}x{}",
+                        "stats fps={:.1} capture_ms={:.1} sends/s={:.1} rgb={:06X} bright={}{} analysis_us={:.0} mode={} border={}x{} static_cells={} source={}",
                         frames as f64 / secs,
                         if frames > 0 { cap_ms / frames as f64 } else { 0.0 },
                         sends as f64 / secs,
@@ -992,7 +992,9 @@ impl<'a> Session<'a> {
                         if frames > 0 { an_us / frames as f64 } else { 0.0 },
                         Mode::from_index(self.sh.mode.load(SeqCst) as usize).name(),
                         amb.border().0,
-                        amb.border().1
+                        amb.border().1,
+                        amb.hud().0,
+                        amb.hud().1.name()
                     ),
                 );
                 (frames, sends, cap_ms, an_us, last_stats) = (0, 0, 0.0, 0.0, now_ms);

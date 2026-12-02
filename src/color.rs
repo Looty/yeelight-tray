@@ -1,22 +1,22 @@
 //! Pure color math: the ambient pipeline of docs/ambient-algorithm.md and the HSV helpers.
 //!
-//! Per frame: black-border crop (letterbox / pillarbox), one pass over the edge ring of the content box in
-//! linear light, colour of interest from the winning 45-degree hue window (24 bins, sticky winner), the
+//! Per frame: black-border crop (letterbox / pillarbox), static-cell mask (areas that stay put while the screen
+//! changes: HUDs, taskbars, toolbars, logos), one pass over the edge ring of the content box in linear light, colour of interest from the winning 45-degree hue window (24 bins, sticky winner), the
 //! preset's pop, brightness = V of the whole-ring linear mean ^ gamma, dark-scene hysteresis, an adaptive
 //! scene-cut detector, and a HyperHDR-style spring (4+ substeps) on the chroma RGB and on brightness.
 //! Nothing here allocates per frame.
 //! Rounding is half to even (`round_ties_even`) throughout.
 
 /// Size of the downscaled capture.
-pub const W: usize = 64;
-pub const H: usize = 36;
+pub const W: usize = 128;
+pub const H: usize = 72;
 
 /// Rows / columns whose brightest channel is below this (5% of 255) count as black bars.
 const BORDER_THRESHOLD: u32 = 13;
 /// A new border is adopted after this many consecutive identical detections (Hyperion borderFrameCnt).
 pub const BORDER_FRAMES: u32 = 50;
-const MAX_BAND_H: usize = 11;
-const MAX_BAND_W: usize = 19;
+const MAX_BAND_H: usize = 22;
+const MAX_BAND_W: usize = 38;
 const BINS: usize = 24;
 /// Dark-scene hysteresis on Ve (Philips US7859595 T1 / T2).
 const DARK_ENTER: f64 = 0.05;
@@ -30,6 +30,47 @@ const SETTLE_FRAMES: u32 = 5;
 /// The settle flush's thresholds never go below this, so rounding jitter or a 1-unit flip at rest is not sent.
 const SETTLE_MIN_DZ: i32 = 2;
 const INV255: f64 = 1.0 / 255.0;
+/// Static-cell (HUD) filter. A cell has changed when a channel moved more than this since the last screen change.
+const CELL_DIFF: u32 = 24;
+/// A screen change: at least this share of all cells differs from the snapshot, on two frames in a row
+/// (a 1-frame flash is not one).
+const SCENE_SHARE: f64 = 0.25;
+/// Per-cell score: +1 for each screen change the cell sat through unchanged, -1 for each it changed in.
+/// Masked (HUD, taskbar, black margin, logo) at HUD_SCORE or more. The asymmetry is the hysteresis: one
+/// change in a well-known HUD cell (an HP tick, the cursor) does not unmask it.
+const HUD_SCORE: u8 = 2;
+const HUD_SCORE_MAX: u8 = 4;
+/// Live cells needed to use the masked ring; with fewer, all live cells of the content box; with fewer
+/// still, the plain ring (no filter).
+const MIN_LIVE: u32 = 144;
+
+/// Which pixels a frame's colour came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The edge ring without its static (HUD) cells. With no static cells this is the plain ring.
+    Ring,
+    /// The live ring was too thin: every live cell of the content box.
+    Live,
+    /// Too few live cells anywhere: the plain ring, static cells included.
+    Plain,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Ring => "ring",
+            Source::Live => "live",
+            Source::Plain => "plain",
+        }
+    }
+}
+
+/// True when any channel of two 0x??RRGGBB pixels differs by more than CELL_DIFF.
+#[inline(always)]
+fn cell_changed(a: u32, b: u32) -> bool {
+    let d = |s: u32| ((a >> s) & 255).abs_diff((b >> s) & 255) > CELL_DIFF;
+    d(16) || d(8) || d(0)
+}
 
 /// Intensity presets (Hue Sync names). Every number is from the doc's "Modes" section.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,6 +408,14 @@ pub struct Ambient {
     /// Brightness actually emitted (after brightCap), 0..1.
     out_b: f64,
     rest_frames: u32,
+    // HUD filter (allocated once): the frame at the last screen change, per-cell scores, a change seen
+    // on the previous frame (waiting for confirmation), and how many cells are masked.
+    hud_snap: Vec<u32>,
+    hud_score: Vec<u8>,
+    hud_init: bool,
+    hud_pending: bool,
+    hud_cells: u32,
+    source: Source,
 }
 
 impl Default for Ambient {
@@ -402,7 +451,18 @@ impl Ambient {
             v: [0.0; 4],
             out_b: 0.0,
             rest_frames: 0,
+            hud_snap: vec![0; W * H],
+            hud_score: vec![0; W * H],
+            hud_init: false,
+            hud_pending: false,
+            hud_cells: 0,
+            source: Source::Ring,
         }
+    }
+
+    /// Cells masked as static (HUD) and where the last frame's colour came from.
+    pub fn hud(&self) -> (u32, Source) {
+        (self.hud_cells, self.source)
     }
 
     /// Black bars in use: (columns each side, rows each side).
@@ -416,9 +476,10 @@ impl Ambient {
     }
 
     /// Start (or resume after a pause): the next frame snaps the spring to its target, the cut history
-    /// starts over. Border, dark state and hue winner are kept.
+    /// starts over. Border, dark state, hue winner and the HUD mask are kept.
     pub fn restart(&mut self) {
         self.started = false;
+        self.hud_pending = false;
         self.prev = None;
         self.pending = None;
         self.hist_n = 0;
@@ -467,6 +528,36 @@ impl Ambient {
         }
     }
 
+    /// Static-cell (HUD) mask. Judged only at confirmed screen changes (at least SCENE_SHARE of the cells differ
+    /// from the snapshot, two frames in a row), so it never changes between them: a cell that sat through the
+    /// change gains a point, one that changed loses one. A static screen (desktop, paused video) has no screen
+    /// changes, so nothing is ever masked there.
+    fn update_hud(&mut self, px: &[u32]) {
+        let px = &px[..W * H];
+        if !self.hud_init {
+            self.hud_snap.copy_from_slice(px);
+            self.hud_init = true;
+            return;
+        }
+        let changed = px.iter().zip(&self.hud_snap).filter(|(&a, &b)| cell_changed(a, b)).count();
+        if (changed as f64) < SCENE_SHARE * (W * H) as f64 {
+            self.hud_pending = false;
+            return;
+        }
+        if !self.hud_pending {
+            self.hud_pending = true; // confirm on the next frame
+            return;
+        }
+        self.hud_pending = false;
+        let mut masked = 0;
+        for ((s, &v), &old) in self.hud_score.iter_mut().zip(px).zip(&self.hud_snap) {
+            *s = if cell_changed(v, old) { s.saturating_sub(1) } else { (*s + 1).min(HUD_SCORE_MAX) };
+            masked += u32::from(*s >= HUD_SCORE);
+        }
+        self.hud_cells = masked;
+        self.hud_snap.copy_from_slice(px);
+    }
+
     /// The raw target of one frame (steps 1-5). px: 0x??RRGGBB pixels, W*H.
     pub fn analyze(&mut self, px: &[u32], p: &Params) -> Target {
         self.before = (self.winner, self.held, self.dark);
@@ -474,25 +565,49 @@ impl Ambient {
             return self.held_target(0.0);
         }
         self.update_border(px);
+        self.update_hud(px);
 
-        // Edge ring: outer 20% of the content box.
+        // Edge ring: outer 20% of the content box, without static (HUD) cells. Too few live ring cells: all
+        // live cells of the box; too few of those: the plain ring.
         let (bw, bh) = self.band;
         let (x0, x1, y0, y1) = (bw, W - bw, bh, H - bh);
         let bx = ((x1 - x0) as f64 * 0.2).round_ties_even() as usize;
         let by = ((y1 - y0) as f64 * 0.2).round_ties_even() as usize;
-        let mut acc = Acc::new();
-        for y in y0..y1 {
-            let row = &px[y * W..y * W + W];
-            if y < y0 + by || y >= y1 - by {
-                for &v in &row[x0..x1] {
-                    acc.add(v, &self.lin);
-                }
-            } else {
-                for &v in row[x0..x0 + bx].iter().chain(&row[x1 - bx..x1]) {
-                    acc.add(v, &self.lin);
+        let ring = |x: usize, y: usize| y < y0 + by || y >= y1 - by || x < x0 + bx || x >= x1 - bx;
+        let live = |i: usize| self.hud_score[i] < HUD_SCORE;
+        let (mut live_ring, mut live_box) = (0u32, 0u32);
+        if self.hud_cells > 0 {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if live(y * W + x) {
+                        live_box += 1;
+                        live_ring += u32::from(ring(x, y));
+                    }
                 }
             }
         }
+        let source = if self.hud_cells == 0 || live_ring >= MIN_LIVE {
+            Source::Ring
+        } else if live_box >= MIN_LIVE {
+            Source::Live
+        } else {
+            Source::Plain
+        };
+        let mut acc = Acc::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * W + x;
+                let take = match source {
+                    Source::Ring => ring(x, y) && live(i),
+                    Source::Live => live(i),
+                    Source::Plain => ring(x, y),
+                };
+                if take {
+                    acc.add(px[i], &self.lin);
+                }
+            }
+        }
+        self.source = source;
         self.ring_px = acc.n;
         let n = f64::from(acc.n.max(1));
         let ve = oetf(acc.sr.max(acc.sg).max(acc.sb) / n).clamp(0.0, 1.0);
