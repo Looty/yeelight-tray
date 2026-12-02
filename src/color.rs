@@ -25,6 +25,8 @@ const CUT_HISTORY: usize = 15;
 /// The spring counts as resting below these (per second / absolute, 0..1 units).
 const REST_V: f64 = 0.01;
 const REST_X: f64 = 0.003;
+/// The spring counts as moving (fine-step sends) when a channel or the brightness is this far off target.
+const MOVING_X: f64 = 0.03;
 /// Frames at rest before the settle flush applies (it stays on while the spring rests).
 const SETTLE_FRAMES: u32 = 5;
 /// The settle flush's thresholds never go below this, so rounding jitter or a 1-unit flip at rest is not sent.
@@ -100,6 +102,8 @@ pub struct Preset {
     pub dz_bri: i32,
     /// The previous hue winner is kept while its pooled weight is at least this share of the best.
     pub sticky: f64,
+    /// A confirmed scene cut snaps the spring; false = the spring glides through cuts too.
+    pub snap: bool,
 }
 
 impl Mode {
@@ -138,7 +142,7 @@ impl Mode {
     }
 
     pub fn preset(self) -> Preset {
-        let p = |k, d, pop, gamma, cut_min, cut_fade_ms, bright_cap, dz: (i32, i32, i32), sticky| Preset {
+        let p = |k, d, pop, gamma, cut_min, cut_fade_ms, bright_cap, dz: (i32, i32, i32), sticky, snap| Preset {
             k,
             d,
             pop,
@@ -150,12 +154,13 @@ impl Mode {
             dz_sat: dz.1,
             dz_bri: dz.2,
             sticky,
+            snap,
         };
         match self {
-            Mode::Subtle => p(40.0, 13.4, 1.2, 1.7, 0.45, 400, 3.0, (8, 8, 4), 0.75),
-            Mode::Moderate => p(150.0, 26.0, 1.5, 1.5, 0.30, 200, 5.0, (6, 6, 3), 0.8),
-            Mode::High => p(400.0, 42.4, 1.7, 1.3, 0.25, 100, 10.0, (4, 4, 2), 0.85),
-            Mode::Intense => p(1000.0, 67.0, 2.0, 1.2, 0.20, 40, f64::INFINITY, (3, 3, 2), 0.9),
+            Mode::Subtle => p(40.0, 13.4, 1.2, 1.7, 0.45, 400, 3.0, (8, 8, 4), 0.6, false),
+            Mode::Moderate => p(150.0, 26.0, 1.5, 1.5, 0.30, 200, 5.0, (6, 6, 3), 0.7, false),
+            Mode::High => p(400.0, 42.4, 1.7, 1.3, 0.25, 100, 10.0, (4, 4, 2), 0.85, true),
+            Mode::Intense => p(1000.0, 67.0, 2.0, 1.2, 0.20, 40, f64::INFINITY, (3, 3, 2), 0.9, true),
         }
     }
 }
@@ -178,7 +183,8 @@ impl Preset {
     /// The engine's send decision: (send set_hsv, send set_bright) for the quantized output `q`, given the last
     /// sent (hue, sat, bright), -1 = nothing sent yet. The hue only counts when either side has saturation >= 15.
     pub fn sends(&self, out: &Out, q: (i32, i32, i32), sent: (i32, i32, i32)) -> (bool, bool) {
-        let (dz_hue, dz_sat, dz_bri) = self.dead_zone(out.cut, out.settled);
+        // Mid-glide every step counts (one smooth glide, not a staircase of dead-zone-sized steps).
+        let (dz_hue, dz_sat, dz_bri) = if out.moving { (2, 1, 1) } else { self.dead_zone(out.cut, out.settled) };
         let hue_moved = sent.0 < 0 || (hue_dist(q.0, sent.0) >= dz_hue && q.1.max(sent.1) >= 15);
         (hue_moved || (q.1 - sent.1).abs() >= dz_sat, sent.2 < 0 || (q.2 - sent.2).abs() >= dz_bri)
     }
@@ -231,12 +237,13 @@ pub struct Target {
     /// Hue (degrees) and saturation (0..1) of `c`.
     pub h: f64,
     pub s: f64,
-    /// Encoded V of the whole-ring linear mean (0..1).
-    pub ve: f64,
     /// Target brightness 1..bright_max.
     pub bright: f64,
     /// Dark scene: chroma held, brightness at the floor.
     pub dark: bool,
+    /// Encoded whole-ring mean RGB (0..1), for the cut detector: unlike `c` it does not jump when the hue
+    /// winner flips on a nearly unchanged screen.
+    pub mean: [f64; 3],
 }
 
 impl Target {
@@ -256,6 +263,8 @@ pub struct Out {
     pub cut: bool,
     /// The spring has been at rest for at least SETTLE_FRAMES frames (settle flush: narrower dead zone).
     pub settled: bool,
+    /// The spring is well off its target (a real glide, not jitter): send fine steps.
+    pub moving: bool,
 }
 
 impl Out {
@@ -268,22 +277,14 @@ impl Out {
     }
 }
 
-/// Cut-detector sample: chroma point (S cos H, S sin H) plus Ve.
+/// Cut-detector sample: the encoded whole-ring mean RGB.
 #[derive(Clone, Copy, Debug, Default)]
-struct Cue {
-    x: f64,
-    y: f64,
-    ve: f64,
-}
+struct Cue([f64; 3]);
 
 impl Cue {
-    fn of(t: &Target) -> Cue {
-        let a = t.h.to_radians();
-        Cue { x: t.s * a.cos(), y: t.s * a.sin(), ve: t.ve }
-    }
-
+    /// Largest channel difference.
     fn dist(&self, o: &Cue) -> f64 {
-        (self.x - o.x).hypot(self.y - o.y).max((self.ve - o.ve).abs())
+        (0..3).map(|i| (self.0[i] - o.0[i]).abs()).fold(0.0, f64::max)
     }
 }
 
@@ -562,7 +563,7 @@ impl Ambient {
     pub fn analyze(&mut self, px: &[u32], p: &Params) -> Target {
         self.before = (self.winner, self.held, self.dark);
         if px.len() < W * H {
-            return self.held_target(0.0);
+            return self.held_target([0.0; 3]);
         }
         self.update_border(px);
         self.update_hud(px);
@@ -610,7 +611,8 @@ impl Ambient {
         self.source = source;
         self.ring_px = acc.n;
         let n = f64::from(acc.n.max(1));
-        let ve = oetf(acc.sr.max(acc.sg).max(acc.sb) / n).clamp(0.0, 1.0);
+        let mean = [acc.sr, acc.sg, acc.sb].map(|s| oetf(s / n).clamp(0.0, 1.0));
+        let ve = mean[0].max(mean[1]).max(mean[2]);
 
         if self.dark {
             if ve > DARK_LEAVE {
@@ -620,7 +622,7 @@ impl Ambient {
             self.dark = true;
         }
         if self.dark {
-            return self.held_target(ve);
+            return self.held_target(mean);
         }
 
         // Colour of interest: winning 45-degree hue window (sticky) plus the neutral pixels.
@@ -647,13 +649,13 @@ impl Ambient {
             cw += pool[j];
         }
         if cw <= 0.0 {
-            return self.held_target(ve);
+            return self.held_target(mean);
         }
         // White-balance trim in linear light, encode, normalise to max channel 1.
         let mut c = [oetf(cr / cw * p.wb[0]), oetf(cg / cw * p.wb[1]), oetf(cb / cw * p.wb[2])];
         let m = c[0].max(c[1]).max(c[2]);
         if m <= 1e-6 {
-            return self.held_target(ve);
+            return self.held_target(mean);
         }
         for ch in &mut c {
             *ch /= m;
@@ -668,20 +670,20 @@ impl Ambient {
         self.held = c;
         let (h, s) = rgb_to_hs(c[0], c[1], c[2]);
         let bright = (1.0 + (p.bright_max - 1.0) * ve.powf(p.gamma)).clamp(1.0, p.bright_max);
-        Target { c, h, s, ve, bright, dark: false }
+        Target { c, h, s, bright, dark: false, mean }
     }
 
     /// Dark (or no usable color): hold the last chroma, brightness at the floor.
-    fn held_target(&self, ve: f64) -> Target {
+    fn held_target(&self, mean: [f64; 3]) -> Target {
         let c = self.held;
         let (h, s) = rgb_to_hs(c[0], c[1], c[2]);
-        Target { c, h, s, ve, bright: 1.0, dark: true }
+        Target { c, h, s, bright: 1.0, dark: true, mean }
     }
 
     /// Steps 6-7: cut detector, spring, brightness cap.
     pub fn smooth(&mut self, t: &Target, dt: f64, p: &Params) -> Out {
         let pr = &p.preset;
-        let cue = Cue::of(t);
+        let cue = Cue(t.mean);
         let tv = [t.c[0], t.c[1], t.c[2], t.bright / 100.0];
         if !self.started {
             self.started = true;
@@ -692,7 +694,7 @@ impl Ambient {
             self.prev = Some(cue);
             self.pending = None;
             self.rest_frames = 0;
-            return self.output(false, false);
+            return self.output(false, false, false);
         }
 
         // Scene cut: a big jump relative to recent motion, confirmed when the next frame stays there.
@@ -724,6 +726,7 @@ impl Ambient {
         } else {
             (self.winner, self.held, self.dark) = self.before;
         }
+        let cut = cut && pr.snap;
         if cut {
             self.x = self.tgt;
             self.v = [0.0; 4];
@@ -737,12 +740,13 @@ impl Ambient {
 
         let at_rest = (0..4).all(|i| self.v[i].abs() < REST_V && (self.tgt[i] - self.x[i]).abs() < REST_X) && (self.x[3] - self.out_b).abs() < REST_X;
         self.rest_frames = if at_rest { self.rest_frames.saturating_add(1) } else { 0 };
-        self.output(cut, self.rest_frames >= SETTLE_FRAMES)
+        let moving = (0..4).any(|i| (self.tgt[i] - self.x[i]).abs() > MOVING_X) || (self.x[3] - self.out_b).abs() > MOVING_X;
+        self.output(cut, self.rest_frames >= SETTLE_FRAMES, moving)
     }
 
-    fn output(&self, cut: bool, settled: bool) -> Out {
+    fn output(&self, cut: bool, settled: bool, moving: bool) -> Out {
         let (h, s) = rgb_to_hs(self.x[0].clamp(0.0, 1.0), self.x[1].clamp(0.0, 1.0), self.x[2].clamp(0.0, 1.0));
-        Out { h, s, bright: (self.out_b * 100.0).clamp(1.0, 100.0), cut, settled }
+        Out { h, s, bright: (self.out_b * 100.0).clamp(1.0, 100.0), cut, settled, moving }
     }
 }
 

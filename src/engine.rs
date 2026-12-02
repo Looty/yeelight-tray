@@ -849,7 +849,8 @@ impl<'a> Session<'a> {
 
     fn frame_loop(&mut self, fps: u32) -> End {
         let interval = 1000.0 / fps as f64;
-        let smooth_ms = ((interval * 2.0).round_ties_even() as i32).max(30); // fade spans 2 frames
+        // The strip's own fade spans at least 2 frames, so consecutive fades overlap into one glide at any fps.
+        let smooth_ms = ((interval * 2.0).round_ties_even() as i32).max(67);
 
         // Ambient pipeline (docs/ambient-algorithm.md): crop, colour of interest, spring, cut detector.
         // Boxed: its state is a few KB, kept off the engine thread's small stack.

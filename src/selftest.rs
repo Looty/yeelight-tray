@@ -40,7 +40,7 @@ fn bright_sends(mode: Mode, frames: usize, from: usize, bright: impl Fn(usize) -
     let mut a = Ambient::new();
     let (mut sent, mut n, mut last) = ((-1, -1, -1), 0, 0.0);
     for f in 0..frames {
-        let t = Target { c: [1.0; 3], h: 0.0, s: 0.0, ve: 0.5, bright: bright(f), dark: false };
+        let t = Target { c: [1.0; 3], h: 0.0, s: 0.0, bright: bright(f), dark: false, mean: [0.5; 3] };
         let o = a.smooth(&t, 1.0 / 30.0, &p);
         let q = o.quantized();
         let (hsv, bri) = p.preset.sends(&o, q, sent);
@@ -147,7 +147,7 @@ pub fn run() -> i32 {
     split(&mut px, 34);
     let unstuck = one(&px, &pm).rgb();
     t.check(
-        "hue winner is sticky (0.8), switches on a clear majority",
+        "hue winner is sticky (0.7), switches on a clear majority",
         seq == [0xFF0000, 0xFF0000, 0x0000FF] && unstuck == 0x0000FF,
         format!("{seq:06X?}, fresh 2832/3040 -> {unstuck:06X}"),
     );
@@ -407,14 +407,42 @@ pub fn run() -> i32 {
         }
         (cut_at, first, max_step, prev_b)
     };
-    let (cut_at, first, max_step, end) = cut_run(Mode::Moderate);
+    let (cut_at, _, max_step, end) = cut_run(Mode::Moderate);
     t.check(
-        "scene cut confirmed on the next frame, snaps the hue, brightCap 5/frame",
-        cut_at == Some(1) && first.s > 0.99 && (first.h < 1.0 || first.h > 359.0) && max_step <= 5.0 + 1e-9 && (end - 100.0).abs() < 0.01,
+        "moderate: a scene cut glides (no snap), brightCap 5/frame, lands within 1 s",
+        cut_at.is_none() && max_step <= 5.0 + 1e-9 && (end - 100.0).abs() < 0.5,
+        format!("cut at {cut_at:?}, max bright step {max_step:.2}, end {end:.1}"),
+    );
+    let (cut_at, first, max_step, end) = cut_run(Mode::High);
+    t.check(
+        "high: scene cut confirmed on the next frame, snaps the hue, brightCap 10/frame",
+        cut_at == Some(1) && first.s > 0.99 && (first.h < 1.0 || first.h > 359.0) && max_step <= 10.0 + 1e-9 && (end - 100.0).abs() < 0.01,
         format!("cut at {cut_at:?}, h={:.0} s={:.2}, max bright step {max_step:.2}, end {end:.1}", first.h, first.s),
     );
     let (cut_at, first, _, _) = cut_run(Mode::Intense);
     t.check("intense: cut snaps brightness too (no cap)", cut_at == Some(1) && (first.bright - 100.0).abs() < 0.01, format!("cut at {cut_at:?}, b={:.1}", first.bright));
+    // A hue-winner flip on a nearly unchanged screen (the red/blue balance drifting a little) is not a cut: the
+    // light glides between the hues. Red rows 48 <-> 18 of 72, moved one row per frame.
+    let mut a = Ambient::new();
+    let (mut flip_cuts, mut flips, mut max_jump) = (0, 0, 0.0f64);
+    let (mut was_red, mut prev) = (true, Out::default());
+    for f in 0..240usize {
+        let k = f % 60;
+        fill(&mut px, 0x0000FF);
+        px[..if k < 30 { 48 - k } else { k - 12 } * W].fill(0xFF0000);
+        let o = a.step(&px, dt, &pm);
+        flip_cuts += u32::from(o.cut);
+        let red = o.h < 60.0 || o.h > 300.0;
+        if f > 0 {
+            flips += u32::from(red != was_red);
+            // chroma point (s cos h, s sin h): how far the emitted colour moves in one frame
+            let at = |o: &Out| (o.s * o.h.to_radians().cos(), o.s * o.h.to_radians().sin());
+            let ((x0, y0), (x1, y1)) = (at(&prev), at(&o));
+            max_jump = max_jump.max((x1 - x0).hypot(y1 - y0));
+        }
+        (was_red, prev) = (red, o);
+    }
+    t.check("hue-winner flip glides, is not a cut", flip_cuts == 0 && flips > 0 && max_jump < 0.6, format!("cuts {flip_cuts}, flips {flips}, max step {max_jump:.2}"));
     // A slow fade is never a cut.
     let mut a = Ambient::new();
     let mut cuts = 0;
