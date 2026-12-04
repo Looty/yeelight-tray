@@ -1,4 +1,4 @@
-//! GDI screen capture: the primary screen, StretchBlt (COLORONCOLOR, sampled) into a 64x36 32bpp DIB.
+//! GDI screen capture: the primary screen, StretchBlt (COLORONCOLOR, sampled) into a W x H (128x72) 32bpp DIB.
 //! All GDI objects are created once and reused; a frame allocates nothing.
 
 use windows::Win32::Graphics::Gdi::*;

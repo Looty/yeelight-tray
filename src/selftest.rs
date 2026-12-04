@@ -40,7 +40,7 @@ fn bright_sends(mode: Mode, frames: usize, from: usize, bright: impl Fn(usize) -
     let mut a = Ambient::new();
     let (mut sent, mut n, mut last) = ((-1, -1, -1), 0, 0.0);
     for f in 0..frames {
-        let t = Target { c: [1.0; 3], h: 0.0, s: 0.0, ve: 0.5, bright: bright(f), dark: false };
+        let t = Target { c: [1.0; 3], h: 0.0, s: 0.0, bright: bright(f), dark: false, mean: [0.5; 3] };
         let o = a.smooth(&t, 1.0 / 30.0, &p);
         let q = o.quantized();
         let (hsv, bri) = p.preset.sends(&o, q, sent);
@@ -89,7 +89,7 @@ pub fn run() -> i32 {
     fill(&mut px, 0xFF0000);
     let mut a = Ambient::new();
     let s = a.analyze(&px, &pm);
-    t.check("ring = outer 20% (1468 px)", a.ring_px() == 1468, format!("{} of {} px", a.ring_px(), W * H));
+    t.check("ring = outer 20% (5872 px)", a.ring_px() == 5872, format!("{} of {} px", a.ring_px(), W * H));
     t.check("pure red -> FF0000, bright 100", !s.dark && s.rgb() == 0xFF0000 && (s.bright - 100.0).abs() < 0.01, format!("{:06X} b={:.1}", s.rgb(), s.bright));
     fill(&mut px, 0x808080);
     let s = one(&px, &pm);
@@ -117,12 +117,12 @@ pub fn run() -> i32 {
     t.check("dark hysteresis (0.05 / 0.08)", seq == "--DD-", &seq);
     // mostly gray ring with a saturated blue band: saturation weighting makes it clearly blue
     fill(&mut px, 0x606060);
-    px[..4 * W].fill(0x0030FF);
+    px[..8 * W].fill(0x0030FF);
     let mixed = one(&px, &pm).rgb();
     t.check("saturated band dominates gray", (mixed & 255) == 255 && ((mixed >> 16) & 255) < 128, format!("{mixed:06X}"));
     fill(&mut px, 0x123456);
-    for y in 8..28 {
-        px[y * W + 14..y * W + 50].fill(0xFF0000);
+    for y in 16..56 {
+        px[y * W + 28..y * W + 100].fill(0xFF0000);
     }
     let s = one(&px, &pm);
     t.check("center is ignored (edges only)", ((s.rgb() >> 16) & 255) < 128, format!("{:06X}", s.rgb()));
@@ -133,28 +133,28 @@ pub fn run() -> i32 {
     }
     let s = one(&px, &pm);
     t.check("50/50 red+blue -> red or blue, not magenta", s.rgb() == 0xFF0000 || s.rgb() == 0x0000FF, format!("{:06X}", s.rgb()));
-    // hue stickiness: ring rows 0..r red, the rest blue (rows 0..19 = 760 red px, 0..17 = 708, 0..12 = 578 of 1468)
+    // hue stickiness: ring rows 0..r red, the rest blue (rows 0..38 = 3040 red px, 0..34 = 2832, 0..24 = 2312 of 5872)
     let split = |px: &mut [u32], rows: usize| {
         fill(px, 0x0000FF);
         px[..rows * W].fill(0xFF0000);
     };
     let mut a = Ambient::new();
     let mut seq = Vec::new();
-    for rows in [19, 17, 12] {
+    for rows in [38, 34, 24] {
         split(&mut px, rows);
         seq.push(a.analyze(&px, &pm).rgb());
     }
-    split(&mut px, 17);
+    split(&mut px, 34);
     let unstuck = one(&px, &pm).rgb();
     t.check(
-        "hue winner is sticky (0.8), switches on a clear majority",
+        "hue winner is sticky (0.7), switches on a clear majority",
         seq == [0xFF0000, 0xFF0000, 0x0000FF] && unstuck == 0x0000FF,
-        format!("{seq:06X?}, fresh 708/760 -> {unstuck:06X}"),
+        format!("{seq:06X?}, fresh 2832/3040 -> {unstuck:06X}"),
     );
-    // letterbox: 5 black rows top and bottom are adopted after 50 identical frames, not before
+    // letterbox: 10 black rows top and bottom are adopted after 50 identical frames, not before
     fill(&mut px, 0xFFFFFF);
-    px[..5 * W].fill(0);
-    px[(H - 5) * W..].fill(0);
+    px[..10 * W].fill(0);
+    px[(H - 10) * W..].fill(0);
     let mut a = Ambient::new();
     let mut b49 = 0.0;
     for _ in 0..BORDER_FRAMES - 1 {
@@ -165,8 +165,71 @@ pub fn run() -> i32 {
     let after = (a.border(), b50);
     t.check(
         "letterbox adopted after 50 frames, not before",
-        before.0 == (0, 0) && before.1 < 80.0 && after.0 == (0, 5) && (after.1 - 100.0).abs() < 0.01,
+        before.0 == (0, 0) && before.1 < 80.0 && after.0 == (0, 10) && (after.1 - 100.0).abs() < 0.01,
         format!("49: {:?} b={:.0}; 50: {:?} b={:.0}", before.0, before.1, after.0, after.1),
+    );
+    // Static-cell filter. Scene A = dull green, B = dull blue on the top 64 rows; a static saturated red bar on
+    // the bottom 8 rows (a HUD, taskbar, logo...). Each scene is held for 3 frames (a screen change is confirmed
+    // on its 2nd frame).
+    let scene = |px: &mut [u32], top: u32| {
+        fill(px, top);
+        px[(H - 8) * W..].fill(0xFF0000);
+    };
+    let mut a = Ambient::new();
+    scene(&mut px, 0x608060);
+    let first = a.analyze(&px, &pm);
+    let mut learned = Vec::new();
+    for top in [0x606080, 0x608060] {
+        for _ in 0..3 {
+            scene(&mut px, top);
+            a.analyze(&px, &pm);
+        }
+        learned.push(a.hud().0);
+    }
+    let s = a.analyze(&px, &pm); // scene A again, bar masked
+    t.check(
+        "static saturated bar wins at first, is masked after 2 screen changes",
+        first.rgb() == 0xFF0000 && learned == [0, 8 * W as u32] && a.hud().1 == Source::Ring && (s.h - 120.0).abs() < 5.0,
+        format!("first {:06X}, masked {learned:?}, then {:06X} h={:.0} via {}", first.rgb(), s.rgb(), s.h, a.hud().1.name()),
+    );
+    // A few masked cells change (cursor over the bar, a bar value ticking): no colour change, mask unchanged.
+    for y in H - 4..H {
+        px[y * W + 60..y * W + 64].fill(0x0000FF);
+    }
+    let mut same = true;
+    for _ in 0..30 {
+        same &= a.analyze(&px, &pm).rgb() == s.rgb();
+    }
+    t.check("a change inside the masked area flips nothing", same && a.hud().0 == 8 * W as u32, format!("masked {}", a.hud().0));
+    // A static screen never masks anything: identical to the unfiltered pipeline.
+    let mut a = Ambient::new();
+    scene(&mut px, 0x608060);
+    let mut s = a.analyze(&px, &pm);
+    for _ in 0..100 {
+        s = a.analyze(&px, &pm);
+    }
+    let fresh = one(&px, &pm);
+    t.check(
+        "static screen: nothing masked, same as unfiltered",
+        a.hud().0 == 0 && s.rgb() == fresh.rgb() && s.bright == fresh.bright,
+        format!("masked {}, {:06X} vs {:06X}", a.hud().0, s.rgb(), fresh.rgb()),
+    );
+    // Too few live cells: the plain ring. Three 24-row bands change in turn: the top 4 times (the rest reaches
+    // the max score), the middle twice (now masked: top 2, middle 2), then the bottom once (bottom 3): all masked.
+    let mut a = Ambient::new();
+    fill(&mut px, 0x404040);
+    for (band, c) in [(0, 0x00A000), (0, 0xA000A0), (0, 0x00A000), (0, 0xA000A0), (1, 0x00A000), (1, 0xA000A0), (2, 0x00A000)] {
+        px[band * 24 * W..(band + 1) * 24 * W].fill(c);
+        for _ in 0..3 {
+            a.analyze(&px, &pm);
+        }
+    }
+    let s = a.analyze(&px, &pm);
+    let fresh = one(&px, &pm);
+    t.check(
+        "no live cells: falls back to the plain ring",
+        a.hud().1 == Source::Plain && s.rgb() == fresh.rgb() && s.bright == fresh.bright,
+        format!("via {}, masked {}, {:06X} vs {:06X}", a.hud().1.name(), a.hud().0, s.rgb(), fresh.rgb()),
     );
     // pop: a moderately colorful scene gets more saturated with Strong than with Off
     fill(&mut px, 0xC08060);
@@ -257,8 +320,8 @@ pub fn run() -> i32 {
         for f in 0..330 {
             fill(&mut px, 0x303030);
             if (f / 16) % 2 == 1 {
-                for y in 0..2 {
-                    px[y * W..y * W + 4].fill(0xFFFFFF);
+                for y in 0..4 {
+                    px[y * W..y * W + 8].fill(0xFFFFFF);
                 }
             }
             let o = a.step(&px, dt, &p);
@@ -301,9 +364,9 @@ pub fn run() -> i32 {
         cuts_a == 0 && (oa.h - 240.0).abs() < 1.0 && oa.s > 0.99,
         format!("cuts {cuts_a}, h={:.0} s={:.2} b={:.1}", oa.h, oa.s, oa.bright),
     );
-    // (B) red/blue 760/708 ring (red wins), a 1-frame full-blue flash, the same ring again.
+    // (B) red/blue 3040/2832 ring (red wins), a 1-frame full-blue flash, the same ring again.
     let mut a = Ambient::new();
-    split(&mut px, 19);
+    split(&mut px, 38);
     for _ in 0..20 {
         a.step(&px, dt, &pm);
     }
@@ -312,7 +375,7 @@ pub fn run() -> i32 {
         if f == 0 {
             fill(&mut px, 0x0000FF);
         } else {
-            split(&mut px, 19);
+            split(&mut px, 38);
         }
         ob = a.step(&px, dt, &pm);
         cuts_b += u32::from(ob.cut);
@@ -344,14 +407,42 @@ pub fn run() -> i32 {
         }
         (cut_at, first, max_step, prev_b)
     };
-    let (cut_at, first, max_step, end) = cut_run(Mode::Moderate);
+    let (cut_at, _, max_step, end) = cut_run(Mode::Moderate);
     t.check(
-        "scene cut confirmed on the next frame, snaps the hue, brightCap 5/frame",
-        cut_at == Some(1) && first.s > 0.99 && (first.h < 1.0 || first.h > 359.0) && max_step <= 5.0 + 1e-9 && (end - 100.0).abs() < 0.01,
+        "moderate: a scene cut glides (no snap), brightCap 5/frame, lands within 1 s",
+        cut_at.is_none() && max_step <= 5.0 + 1e-9 && (end - 100.0).abs() < 0.5,
+        format!("cut at {cut_at:?}, max bright step {max_step:.2}, end {end:.1}"),
+    );
+    let (cut_at, first, max_step, end) = cut_run(Mode::High);
+    t.check(
+        "high: scene cut confirmed on the next frame, snaps the hue, brightCap 10/frame",
+        cut_at == Some(1) && first.s > 0.99 && (first.h < 1.0 || first.h > 359.0) && max_step <= 10.0 + 1e-9 && (end - 100.0).abs() < 0.01,
         format!("cut at {cut_at:?}, h={:.0} s={:.2}, max bright step {max_step:.2}, end {end:.1}", first.h, first.s),
     );
     let (cut_at, first, _, _) = cut_run(Mode::Intense);
     t.check("intense: cut snaps brightness too (no cap)", cut_at == Some(1) && (first.bright - 100.0).abs() < 0.01, format!("cut at {cut_at:?}, b={:.1}", first.bright));
+    // A hue-winner flip on a nearly unchanged screen (the red/blue balance drifting a little) is not a cut: the
+    // light glides between the hues. Red rows 48 <-> 18 of 72, moved one row per frame.
+    let mut a = Ambient::new();
+    let (mut flip_cuts, mut flips, mut max_jump) = (0, 0, 0.0f64);
+    let (mut was_red, mut prev) = (true, Out::default());
+    for f in 0..240usize {
+        let k = f % 60;
+        fill(&mut px, 0x0000FF);
+        px[..if k < 30 { 48 - k } else { k - 12 } * W].fill(0xFF0000);
+        let o = a.step(&px, dt, &pm);
+        flip_cuts += u32::from(o.cut);
+        let red = o.h < 60.0 || o.h > 300.0;
+        if f > 0 {
+            flips += u32::from(red != was_red);
+            // chroma point (s cos h, s sin h): how far the emitted colour moves in one frame
+            let at = |o: &Out| (o.s * o.h.to_radians().cos(), o.s * o.h.to_radians().sin());
+            let ((x0, y0), (x1, y1)) = (at(&prev), at(&o));
+            max_jump = max_jump.max((x1 - x0).hypot(y1 - y0));
+        }
+        (was_red, prev) = (red, o);
+    }
+    t.check("hue-winner flip glides, is not a cut", flip_cuts == 0 && flips > 0 && max_jump < 0.6, format!("cuts {flip_cuts}, flips {flips}, max step {max_jump:.2}"));
     // A slow fade is never a cut.
     let mut a = Ambient::new();
     let mut cuts = 0;

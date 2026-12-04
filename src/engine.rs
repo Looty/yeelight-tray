@@ -849,7 +849,8 @@ impl<'a> Session<'a> {
 
     fn frame_loop(&mut self, fps: u32) -> End {
         let interval = 1000.0 / fps as f64;
-        let smooth_ms = ((interval * 2.0).round_ties_even() as i32).max(30); // fade spans 2 frames
+        // The strip's own fade spans at least 2 frames, so consecutive fades overlap into one glide at any fps.
+        let smooth_ms = ((interval * 2.0).round_ties_even() as i32).max(67);
 
         // Ambient pipeline (docs/ambient-algorithm.md): crop, colour of interest, spring, cut detector.
         // Boxed: its state is a few KB, kept off the engine thread's small stack.
@@ -982,7 +983,7 @@ impl<'a> Session<'a> {
                 util::log(
                     &self.paths.log,
                     &format!(
-                        "stats fps={:.1} capture_ms={:.1} sends/s={:.1} rgb={:06X} bright={}{} analysis_us={:.0} mode={} border={}x{}",
+                        "stats fps={:.1} capture_ms={:.1} sends/s={:.1} rgb={:06X} bright={}{} analysis_us={:.0} mode={} border={}x{} static_cells={} source={}",
                         frames as f64 / secs,
                         if frames > 0 { cap_ms / frames as f64 } else { 0.0 },
                         sends as f64 / secs,
@@ -992,7 +993,9 @@ impl<'a> Session<'a> {
                         if frames > 0 { an_us / frames as f64 } else { 0.0 },
                         Mode::from_index(self.sh.mode.load(SeqCst) as usize).name(),
                         amb.border().0,
-                        amb.border().1
+                        amb.border().1,
+                        amb.hud().0,
+                        amb.hud().1.name()
                     ),
                 );
                 (frames, sends, cap_ms, an_us, last_stats) = (0, 0, 0.0, 0.0, now_ms);

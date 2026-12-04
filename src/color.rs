@@ -1,22 +1,22 @@
 //! Pure color math: the ambient pipeline of docs/ambient-algorithm.md and the HSV helpers.
 //!
-//! Per frame: black-border crop (letterbox / pillarbox), one pass over the edge ring of the content box in
-//! linear light, colour of interest from the winning 45-degree hue window (24 bins, sticky winner), the
+//! Per frame: black-border crop (letterbox / pillarbox), static-cell mask (areas that stay put while the screen
+//! changes: HUDs, taskbars, toolbars, logos), one pass over the edge ring of the content box in linear light, colour of interest from the winning 45-degree hue window (24 bins, sticky winner), the
 //! preset's pop, brightness = V of the whole-ring linear mean ^ gamma, dark-scene hysteresis, an adaptive
 //! scene-cut detector, and a HyperHDR-style spring (4+ substeps) on the chroma RGB and on brightness.
 //! Nothing here allocates per frame.
 //! Rounding is half to even (`round_ties_even`) throughout.
 
 /// Size of the downscaled capture.
-pub const W: usize = 64;
-pub const H: usize = 36;
+pub const W: usize = 128;
+pub const H: usize = 72;
 
 /// Rows / columns whose brightest channel is below this (5% of 255) count as black bars.
 const BORDER_THRESHOLD: u32 = 13;
 /// A new border is adopted after this many consecutive identical detections (Hyperion borderFrameCnt).
 pub const BORDER_FRAMES: u32 = 50;
-const MAX_BAND_H: usize = 11;
-const MAX_BAND_W: usize = 19;
+const MAX_BAND_H: usize = 22;
+const MAX_BAND_W: usize = 38;
 const BINS: usize = 24;
 /// Dark-scene hysteresis on Ve (Philips US7859595 T1 / T2).
 const DARK_ENTER: f64 = 0.05;
@@ -25,11 +25,54 @@ const CUT_HISTORY: usize = 15;
 /// The spring counts as resting below these (per second / absolute, 0..1 units).
 const REST_V: f64 = 0.01;
 const REST_X: f64 = 0.003;
+/// The spring counts as moving (fine-step sends) when a channel or the brightness is this far off target.
+const MOVING_X: f64 = 0.03;
 /// Frames at rest before the settle flush applies (it stays on while the spring rests).
 const SETTLE_FRAMES: u32 = 5;
 /// The settle flush's thresholds never go below this, so rounding jitter or a 1-unit flip at rest is not sent.
 const SETTLE_MIN_DZ: i32 = 2;
 const INV255: f64 = 1.0 / 255.0;
+/// Static-cell (HUD) filter. A cell has changed when a channel moved more than this since the last screen change.
+const CELL_DIFF: u32 = 24;
+/// A screen change: at least this share of all cells differs from the snapshot, on two frames in a row
+/// (a 1-frame flash is not one).
+const SCENE_SHARE: f64 = 0.25;
+/// Per-cell score: +1 for each screen change the cell sat through unchanged, -1 for each it changed in.
+/// Masked (HUD, taskbar, black margin, logo) at HUD_SCORE or more. The asymmetry is the hysteresis: one
+/// change in a well-known HUD cell (an HP tick, the cursor) does not unmask it.
+const HUD_SCORE: u8 = 2;
+const HUD_SCORE_MAX: u8 = 4;
+/// Live cells needed to use the masked ring; with fewer, all live cells of the content box; with fewer
+/// still, the plain ring (no filter).
+const MIN_LIVE: u32 = 144;
+
+/// Which pixels a frame's colour came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The edge ring without its static (HUD) cells. With no static cells this is the plain ring.
+    Ring,
+    /// The live ring was too thin: every live cell of the content box.
+    Live,
+    /// Too few live cells anywhere: the plain ring, static cells included.
+    Plain,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Ring => "ring",
+            Source::Live => "live",
+            Source::Plain => "plain",
+        }
+    }
+}
+
+/// True when any channel of two 0x??RRGGBB pixels differs by more than CELL_DIFF.
+#[inline(always)]
+fn cell_changed(a: u32, b: u32) -> bool {
+    let d = |s: u32| ((a >> s) & 255).abs_diff((b >> s) & 255) > CELL_DIFF;
+    d(16) || d(8) || d(0)
+}
 
 /// Intensity presets (Hue Sync names). Every number is from the doc's "Modes" section.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +102,8 @@ pub struct Preset {
     pub dz_bri: i32,
     /// The previous hue winner is kept while its pooled weight is at least this share of the best.
     pub sticky: f64,
+    /// A confirmed scene cut snaps the spring; false = the spring glides through cuts too.
+    pub snap: bool,
 }
 
 impl Mode {
@@ -97,7 +142,7 @@ impl Mode {
     }
 
     pub fn preset(self) -> Preset {
-        let p = |k, d, pop, gamma, cut_min, cut_fade_ms, bright_cap, dz: (i32, i32, i32), sticky| Preset {
+        let p = |k, d, pop, gamma, cut_min, cut_fade_ms, bright_cap, dz: (i32, i32, i32), sticky, snap| Preset {
             k,
             d,
             pop,
@@ -109,12 +154,13 @@ impl Mode {
             dz_sat: dz.1,
             dz_bri: dz.2,
             sticky,
+            snap,
         };
         match self {
-            Mode::Subtle => p(40.0, 13.4, 1.2, 1.7, 0.45, 400, 3.0, (8, 8, 4), 0.75),
-            Mode::Moderate => p(150.0, 26.0, 1.5, 1.5, 0.30, 200, 5.0, (6, 6, 3), 0.8),
-            Mode::High => p(400.0, 42.4, 1.7, 1.3, 0.25, 100, 10.0, (4, 4, 2), 0.85),
-            Mode::Intense => p(1000.0, 67.0, 2.0, 1.2, 0.20, 40, f64::INFINITY, (3, 3, 2), 0.9),
+            Mode::Subtle => p(40.0, 13.4, 1.2, 1.7, 0.45, 400, 3.0, (8, 8, 4), 0.6, false),
+            Mode::Moderate => p(150.0, 26.0, 1.5, 1.5, 0.30, 200, 5.0, (6, 6, 3), 0.7, false),
+            Mode::High => p(400.0, 42.4, 1.7, 1.3, 0.25, 100, 10.0, (4, 4, 2), 0.85, true),
+            Mode::Intense => p(1000.0, 67.0, 2.0, 1.2, 0.20, 40, f64::INFINITY, (3, 3, 2), 0.9, true),
         }
     }
 }
@@ -137,7 +183,8 @@ impl Preset {
     /// The engine's send decision: (send set_hsv, send set_bright) for the quantized output `q`, given the last
     /// sent (hue, sat, bright), -1 = nothing sent yet. The hue only counts when either side has saturation >= 15.
     pub fn sends(&self, out: &Out, q: (i32, i32, i32), sent: (i32, i32, i32)) -> (bool, bool) {
-        let (dz_hue, dz_sat, dz_bri) = self.dead_zone(out.cut, out.settled);
+        // Mid-glide every step counts (one smooth glide, not a staircase of dead-zone-sized steps).
+        let (dz_hue, dz_sat, dz_bri) = if out.moving { (2, 1, 1) } else { self.dead_zone(out.cut, out.settled) };
         let hue_moved = sent.0 < 0 || (hue_dist(q.0, sent.0) >= dz_hue && q.1.max(sent.1) >= 15);
         (hue_moved || (q.1 - sent.1).abs() >= dz_sat, sent.2 < 0 || (q.2 - sent.2).abs() >= dz_bri)
     }
@@ -190,12 +237,13 @@ pub struct Target {
     /// Hue (degrees) and saturation (0..1) of `c`.
     pub h: f64,
     pub s: f64,
-    /// Encoded V of the whole-ring linear mean (0..1).
-    pub ve: f64,
     /// Target brightness 1..bright_max.
     pub bright: f64,
     /// Dark scene: chroma held, brightness at the floor.
     pub dark: bool,
+    /// Encoded whole-ring mean RGB (0..1), for the cut detector: unlike `c` it does not jump when the hue
+    /// winner flips on a nearly unchanged screen.
+    pub mean: [f64; 3],
 }
 
 impl Target {
@@ -215,6 +263,8 @@ pub struct Out {
     pub cut: bool,
     /// The spring has been at rest for at least SETTLE_FRAMES frames (settle flush: narrower dead zone).
     pub settled: bool,
+    /// The spring is well off its target (a real glide, not jitter): send fine steps.
+    pub moving: bool,
 }
 
 impl Out {
@@ -227,22 +277,14 @@ impl Out {
     }
 }
 
-/// Cut-detector sample: chroma point (S cos H, S sin H) plus Ve.
+/// Cut-detector sample: the encoded whole-ring mean RGB.
 #[derive(Clone, Copy, Debug, Default)]
-struct Cue {
-    x: f64,
-    y: f64,
-    ve: f64,
-}
+struct Cue([f64; 3]);
 
 impl Cue {
-    fn of(t: &Target) -> Cue {
-        let a = t.h.to_radians();
-        Cue { x: t.s * a.cos(), y: t.s * a.sin(), ve: t.ve }
-    }
-
+    /// Largest channel difference.
     fn dist(&self, o: &Cue) -> f64 {
-        (self.x - o.x).hypot(self.y - o.y).max((self.ve - o.ve).abs())
+        (0..3).map(|i| (self.0[i] - o.0[i]).abs()).fold(0.0, f64::max)
     }
 }
 
@@ -367,6 +409,14 @@ pub struct Ambient {
     /// Brightness actually emitted (after brightCap), 0..1.
     out_b: f64,
     rest_frames: u32,
+    // HUD filter (allocated once): the frame at the last screen change, per-cell scores, a change seen
+    // on the previous frame (waiting for confirmation), and how many cells are masked.
+    hud_snap: Vec<u32>,
+    hud_score: Vec<u8>,
+    hud_init: bool,
+    hud_pending: bool,
+    hud_cells: u32,
+    source: Source,
 }
 
 impl Default for Ambient {
@@ -402,7 +452,18 @@ impl Ambient {
             v: [0.0; 4],
             out_b: 0.0,
             rest_frames: 0,
+            hud_snap: vec![0; W * H],
+            hud_score: vec![0; W * H],
+            hud_init: false,
+            hud_pending: false,
+            hud_cells: 0,
+            source: Source::Ring,
         }
+    }
+
+    /// Cells masked as static (HUD) and where the last frame's colour came from.
+    pub fn hud(&self) -> (u32, Source) {
+        (self.hud_cells, self.source)
     }
 
     /// Black bars in use: (columns each side, rows each side).
@@ -416,9 +477,10 @@ impl Ambient {
     }
 
     /// Start (or resume after a pause): the next frame snaps the spring to its target, the cut history
-    /// starts over. Border, dark state and hue winner are kept.
+    /// starts over. Border, dark state, hue winner and the HUD mask are kept.
     pub fn restart(&mut self) {
         self.started = false;
+        self.hud_pending = false;
         self.prev = None;
         self.pending = None;
         self.hist_n = 0;
@@ -467,35 +529,90 @@ impl Ambient {
         }
     }
 
+    /// Static-cell (HUD) mask. Judged only at confirmed screen changes (at least SCENE_SHARE of the cells differ
+    /// from the snapshot, two frames in a row), so it never changes between them: a cell that sat through the
+    /// change gains a point, one that changed loses one. A static screen (desktop, paused video) has no screen
+    /// changes, so nothing is ever masked there.
+    fn update_hud(&mut self, px: &[u32]) {
+        let px = &px[..W * H];
+        if !self.hud_init {
+            self.hud_snap.copy_from_slice(px);
+            self.hud_init = true;
+            return;
+        }
+        let changed = px.iter().zip(&self.hud_snap).filter(|(&a, &b)| cell_changed(a, b)).count();
+        if (changed as f64) < SCENE_SHARE * (W * H) as f64 {
+            self.hud_pending = false;
+            return;
+        }
+        if !self.hud_pending {
+            self.hud_pending = true; // confirm on the next frame
+            return;
+        }
+        self.hud_pending = false;
+        let mut masked = 0;
+        for ((s, &v), &old) in self.hud_score.iter_mut().zip(px).zip(&self.hud_snap) {
+            *s = if cell_changed(v, old) { s.saturating_sub(1) } else { (*s + 1).min(HUD_SCORE_MAX) };
+            masked += u32::from(*s >= HUD_SCORE);
+        }
+        self.hud_cells = masked;
+        self.hud_snap.copy_from_slice(px);
+    }
+
     /// The raw target of one frame (steps 1-5). px: 0x??RRGGBB pixels, W*H.
     pub fn analyze(&mut self, px: &[u32], p: &Params) -> Target {
         self.before = (self.winner, self.held, self.dark);
         if px.len() < W * H {
-            return self.held_target(0.0);
+            return self.held_target([0.0; 3]);
         }
         self.update_border(px);
+        self.update_hud(px);
 
-        // Edge ring: outer 20% of the content box.
+        // Edge ring: outer 20% of the content box, without static (HUD) cells. Too few live ring cells: all
+        // live cells of the box; too few of those: the plain ring.
         let (bw, bh) = self.band;
         let (x0, x1, y0, y1) = (bw, W - bw, bh, H - bh);
         let bx = ((x1 - x0) as f64 * 0.2).round_ties_even() as usize;
         let by = ((y1 - y0) as f64 * 0.2).round_ties_even() as usize;
-        let mut acc = Acc::new();
-        for y in y0..y1 {
-            let row = &px[y * W..y * W + W];
-            if y < y0 + by || y >= y1 - by {
-                for &v in &row[x0..x1] {
-                    acc.add(v, &self.lin);
-                }
-            } else {
-                for &v in row[x0..x0 + bx].iter().chain(&row[x1 - bx..x1]) {
-                    acc.add(v, &self.lin);
+        let ring = |x: usize, y: usize| y < y0 + by || y >= y1 - by || x < x0 + bx || x >= x1 - bx;
+        let live = |i: usize| self.hud_score[i] < HUD_SCORE;
+        let (mut live_ring, mut live_box) = (0u32, 0u32);
+        if self.hud_cells > 0 {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if live(y * W + x) {
+                        live_box += 1;
+                        live_ring += u32::from(ring(x, y));
+                    }
                 }
             }
         }
+        let source = if self.hud_cells == 0 || live_ring >= MIN_LIVE {
+            Source::Ring
+        } else if live_box >= MIN_LIVE {
+            Source::Live
+        } else {
+            Source::Plain
+        };
+        let mut acc = Acc::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * W + x;
+                let take = match source {
+                    Source::Ring => ring(x, y) && live(i),
+                    Source::Live => live(i),
+                    Source::Plain => ring(x, y),
+                };
+                if take {
+                    acc.add(px[i], &self.lin);
+                }
+            }
+        }
+        self.source = source;
         self.ring_px = acc.n;
         let n = f64::from(acc.n.max(1));
-        let ve = oetf(acc.sr.max(acc.sg).max(acc.sb) / n).clamp(0.0, 1.0);
+        let mean = [acc.sr, acc.sg, acc.sb].map(|s| oetf(s / n).clamp(0.0, 1.0));
+        let ve = mean[0].max(mean[1]).max(mean[2]);
 
         if self.dark {
             if ve > DARK_LEAVE {
@@ -505,7 +622,7 @@ impl Ambient {
             self.dark = true;
         }
         if self.dark {
-            return self.held_target(ve);
+            return self.held_target(mean);
         }
 
         // Colour of interest: winning 45-degree hue window (sticky) plus the neutral pixels.
@@ -532,13 +649,13 @@ impl Ambient {
             cw += pool[j];
         }
         if cw <= 0.0 {
-            return self.held_target(ve);
+            return self.held_target(mean);
         }
         // White-balance trim in linear light, encode, normalise to max channel 1.
         let mut c = [oetf(cr / cw * p.wb[0]), oetf(cg / cw * p.wb[1]), oetf(cb / cw * p.wb[2])];
         let m = c[0].max(c[1]).max(c[2]);
         if m <= 1e-6 {
-            return self.held_target(ve);
+            return self.held_target(mean);
         }
         for ch in &mut c {
             *ch /= m;
@@ -553,20 +670,20 @@ impl Ambient {
         self.held = c;
         let (h, s) = rgb_to_hs(c[0], c[1], c[2]);
         let bright = (1.0 + (p.bright_max - 1.0) * ve.powf(p.gamma)).clamp(1.0, p.bright_max);
-        Target { c, h, s, ve, bright, dark: false }
+        Target { c, h, s, bright, dark: false, mean }
     }
 
     /// Dark (or no usable color): hold the last chroma, brightness at the floor.
-    fn held_target(&self, ve: f64) -> Target {
+    fn held_target(&self, mean: [f64; 3]) -> Target {
         let c = self.held;
         let (h, s) = rgb_to_hs(c[0], c[1], c[2]);
-        Target { c, h, s, ve, bright: 1.0, dark: true }
+        Target { c, h, s, bright: 1.0, dark: true, mean }
     }
 
     /// Steps 6-7: cut detector, spring, brightness cap.
     pub fn smooth(&mut self, t: &Target, dt: f64, p: &Params) -> Out {
         let pr = &p.preset;
-        let cue = Cue::of(t);
+        let cue = Cue(t.mean);
         let tv = [t.c[0], t.c[1], t.c[2], t.bright / 100.0];
         if !self.started {
             self.started = true;
@@ -577,7 +694,7 @@ impl Ambient {
             self.prev = Some(cue);
             self.pending = None;
             self.rest_frames = 0;
-            return self.output(false, false);
+            return self.output(false, false, false);
         }
 
         // Scene cut: a big jump relative to recent motion, confirmed when the next frame stays there.
@@ -609,6 +726,7 @@ impl Ambient {
         } else {
             (self.winner, self.held, self.dark) = self.before;
         }
+        let cut = cut && pr.snap;
         if cut {
             self.x = self.tgt;
             self.v = [0.0; 4];
@@ -622,12 +740,13 @@ impl Ambient {
 
         let at_rest = (0..4).all(|i| self.v[i].abs() < REST_V && (self.tgt[i] - self.x[i]).abs() < REST_X) && (self.x[3] - self.out_b).abs() < REST_X;
         self.rest_frames = if at_rest { self.rest_frames.saturating_add(1) } else { 0 };
-        self.output(cut, self.rest_frames >= SETTLE_FRAMES)
+        let moving = (0..4).any(|i| (self.tgt[i] - self.x[i]).abs() > MOVING_X) || (self.x[3] - self.out_b).abs() > MOVING_X;
+        self.output(cut, self.rest_frames >= SETTLE_FRAMES, moving)
     }
 
-    fn output(&self, cut: bool, settled: bool) -> Out {
+    fn output(&self, cut: bool, settled: bool, moving: bool) -> Out {
         let (h, s) = rgb_to_hs(self.x[0].clamp(0.0, 1.0), self.x[1].clamp(0.0, 1.0), self.x[2].clamp(0.0, 1.0));
-        Out { h, s, bright: (self.out_b * 100.0).clamp(1.0, 100.0), cut, settled }
+        Out { h, s, bright: (self.out_b * 100.0).clamp(1.0, 100.0), cut, settled, moving }
     }
 }
 
