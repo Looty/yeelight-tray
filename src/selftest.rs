@@ -680,6 +680,12 @@ pub fn run() -> i32 {
     );
     let old = Settings::parse("glow_on_start=0\npop=1.7\nfps=30\n");
     t.check("old ini: pop=1.7 (old Normal) -> preset default", old.pop.is_none() && old.mode == Mode::Moderate && old.gamma.is_none() && old.wb == [1.0; 3], format!("{old:?}"));
+    let always = Settings::parse("glow_on_start=0\nalways_glow_on_start=1\n");
+    t.check(
+        "always_glow_on_start: glow starts on although it was last off",
+        always.starts_glowing() && !always.glow_on_start && Settings::parse(&always.format()) == always && !old.starts_glowing() && s.starts_glowing(),
+        format!("{always:?}"),
+    );
     let bad = Settings::parse("mode=loud\ngamma=0\nwb=1,2\nbright_max=x\npop=default\n");
     t.check("settings garbage -> defaults", bad == Settings::default(), format!("{bad:?}"));
     t.check(

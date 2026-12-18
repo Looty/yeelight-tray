@@ -43,12 +43,13 @@ The icon shows the current glow color. A gray dot means glow is off, a gray ring
 
 - **Left click:** glow on or off. While paused, left click resumes.
 - **Right click** opens the menu:
-  - **Screen glow:** on or off. The tray remembers this across restarts.
+  - **Screen glow:** on or off. The tray remembers this across restarts, unless **Always start with glow on** is checked.
   - **Pause 30 minutes / Pause 1 hour**, or **Resume now** while paused. Pausing puts the strip back as Off does, and glow comes back by itself at the time shown.
   - **Intensity:** Subtle, Moderate (default), High, Intense. Each preset sets how quickly the strip follows the screen, how saturated and bright it is, whether scene cuts snap or glide, and how small a change is ignored.
   - **Pop** (extra saturation): Off (1), Normal (the Intensity preset's own value), Strong (2.3). A different `pop` set by hand in the ini leaves no item checked.
   - **Claude status on strip:** see [Works with yeelight-claude](#works-with-yeelight-claude). Unchecking it creates a `DISABLED` file next to the exe.
   - **Start with Windows:** adds or removes a `YeelightTray` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+  - **Always start with glow on:** the tray starts with glow on even if you had turned it off before the restart. Off by default. Check **Start with Windows** too to get glow at every sign-in.
   - **Exit:** puts the strip back and quits.
 
 Behaviour worth knowing:
@@ -83,7 +84,8 @@ Plain `key=value` lines next to the exe; `#` and `;` start a comment. The tray c
 
 | Key | Values | Default | Set by |
 | --- | --- | --- | --- |
-| `glow_on_start` | `0` or `1` | `0` | Screen glow |
+| `glow_on_start` | `0` or `1` | `0` | Screen glow (its last state) |
+| `always_glow_on_start` | `0` or `1` | `0` | Always start with glow on |
 | `mode` | `subtle`, `moderate`, `high`, `intense` | `moderate` | Intensity |
 | `pop` | `default` or `1` to `3` | `default` (the preset's value) | Pop |
 | `gamma` | `default` or `0.3` to `3` | `default` (1.2 to 1.7 by preset) | hand |
@@ -101,6 +103,7 @@ A new file looks like this:
 
 ```ini
 glow_on_start=0
+always_glow_on_start=0
 mode=moderate
 pop=default
 gamma=default
