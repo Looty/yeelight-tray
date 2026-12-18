@@ -48,6 +48,7 @@ const ID_POP0: usize = 10; // Off, Normal, Strong = 10, 11, 12
 const ID_MODE0: usize = 30; // Subtle, Moderate, High, Intense = 30..33
 const ID_CLAUDE: usize = 20;
 const ID_AUTOSTART: usize = 21;
+const ID_ALWAYS_GLOW: usize = 22;
 const ID_EXIT: usize = 99;
 
 // WM_POWERBROADCAST
@@ -589,6 +590,7 @@ impl App {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             add(m, MF_STRING | check(self.claude_enabled()), ID_CLAUDE, "Claude status on strip");
             add(m, MF_STRING | check(autostart_enabled()), ID_AUTOSTART, "Start with Windows");
+            add(m, MF_STRING | check(self.settings.always_glow_on_start), ID_ALWAYS_GLOW, "Always start with glow on");
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             add(m, MF_STRING, ID_EXIT, "Exit");
             Some(m)
@@ -623,6 +625,10 @@ impl App {
                 }
             }
             ID_AUTOSTART => set_autostart(!autostart_enabled()),
+            ID_ALWAYS_GLOW => {
+                let on = !self.settings.always_glow_on_start;
+                self.save_setting(|s| s.always_glow_on_start = on);
+            }
             ID_EXIT => {
                 self.shutdown("menu");
                 unsafe { PostQuitMessage(0) };
@@ -814,7 +820,7 @@ pub fn run(paths: Paths, force_on: Option<bool>) -> i32 {
         };
 
         let mut settings = Settings::load(&paths.ini);
-        let on = force_on.unwrap_or(settings.glow_on_start);
+        let on = force_on.unwrap_or(settings.starts_glowing());
         if on != settings.glow_on_start {
             settings.glow_on_start = on;
             settings.save(&paths.ini); // keeps strip_host and any other line it does not own

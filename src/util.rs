@@ -209,7 +209,7 @@ pub const POP_STRONG: f64 = 2.3;
 const POP_OLD_NORMAL: f64 = 1.7;
 
 /// The keys `Settings` owns, in the order a new ini lists them.
-const KEYS: [&str; 7] = ["glow_on_start", "mode", "pop", "gamma", "wb", "bright_max", "fps"];
+const KEYS: [&str; 8] = ["glow_on_start", "always_glow_on_start", "mode", "pop", "gamma", "wb", "bright_max", "fps"];
 
 /// `key = value` of one ini line (key lower case); None for comments and other lines.
 fn ini_pair(line: &str) -> Option<(String, &str)> {
@@ -232,7 +232,10 @@ pub fn ini_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// The tray writes only the keys in `KEYS`; every other line (`strip_host`, comments, unknown keys) is kept.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    /// The last glow on/off state, remembered across restarts.
     pub glow_on_start: bool,
+    /// Start with glow on even if it was off when the tray last ran.
+    pub always_glow_on_start: bool,
     pub mode: Mode,
     pub pop: Option<f64>,
     pub gamma: Option<f64>,
@@ -243,8 +246,21 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { glow_on_start: false, mode: Mode::Moderate, pop: None, gamma: None, wb: [1.0; 3], bright_max: 100.0, fps: 30 }
+        Settings {
+            glow_on_start: false,
+            always_glow_on_start: false,
+            mode: Mode::Moderate,
+            pop: None,
+            gamma: None,
+            wb: [1.0; 3],
+            bright_max: 100.0,
+            fps: 30,
+        }
     }
+}
+
+fn parse_bool(v: &str) -> bool {
+    matches!(v, "1" | "true" | "on" | "yes")
 }
 
 fn parse_f64(v: &str) -> Option<f64> {
@@ -264,7 +280,8 @@ impl Settings {
         let mut s = Settings::default();
         for (k, v) in text.lines().filter_map(ini_pair) {
             match k.as_str() {
-                "glow_on_start" => s.glow_on_start = matches!(v, "1" | "true" | "on" | "yes"),
+                "glow_on_start" => s.glow_on_start = parse_bool(v),
+                "always_glow_on_start" => s.always_glow_on_start = parse_bool(v),
                 "mode" => {
                     if let Some(m) = Mode::parse(v) {
                         s.mode = m;
@@ -306,10 +323,16 @@ impl Settings {
         s
     }
 
+    /// Whether glow is on when the tray starts.
+    pub fn starts_glowing(&self) -> bool {
+        self.glow_on_start || self.always_glow_on_start
+    }
+
     /// The written value of each key in `KEYS`.
-    fn values(&self) -> [String; 7] {
+    fn values(&self) -> [String; KEYS.len()] {
         [
             u8::from(self.glow_on_start).to_string(),
+            u8::from(self.always_glow_on_start).to_string(),
             self.mode.name().to_string(),
             fmt_opt(self.pop),
             fmt_opt(self.gamma),
